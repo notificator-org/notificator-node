@@ -2,6 +2,7 @@
 // Внешних зависимостей нет: запросы — встроенный fetch, подпись — node:crypto.
 
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { internals, parseRetryAfter } from "./internal.js";
 
 export const DEFAULT_API_URL = "https://server.notificator.org";
 export const DEFAULT_TIMEOUT_MS = 30_000;
@@ -25,8 +26,6 @@ export interface NotificatorOptions {
    * не повторяются никогда.
    */
   waitOnTestRateLimit?: boolean;
-  /** Пауза перед повтором (по умолчанию setTimeout) — подменяется в тестах. */
-  sleep?: (ms: number) => Promise<void>;
 }
 
 /** Коды ограничений тестового режима (подключение не оплачено). */
@@ -56,7 +55,12 @@ export interface CheckWhatsappResponse {
   existsWhatsapp: boolean;
 }
 
+export interface CheckAccountResponse {
+  exists: boolean;
+}
+
 export interface SendMessageResponse {
+  /** У Telegram уникален только внутри подключения: храните вместе с idInstance. */
   idMessage: string;
 }
 
@@ -64,7 +68,8 @@ export interface SendMessageResponse {
  * Единственный тип ошибки SDK.
  * status — HTTP-статус ответа (0 — ответа не было: неверный номер, сеть, таймаут);
  * code — код ошибки сервера (not_authorized, test_rate_limit, …) или SDK (invalid_phone, network_error, timeout, invalid_response);
- * retryAfter — через сколько секунд повторить (у test_rate_limit, test_daily_limit, instance_create_limit, too_many_requests);
+ * retryAfter — через сколько секунд повторить (у test_rate_limit, test_daily_limit, instance_create_limit, too_many_requests,
+ * new_recipients_limit, sending_paused);
  * recipients — закреплённые номера тестового режима (у test_recipients_limit).
  */
 export class NotificatorError extends Error {
@@ -95,7 +100,6 @@ export class Notificator {
   readonly timeoutMs: number;
   readonly waitOnTestRateLimit: boolean;
   readonly #apiToken: string;
-  readonly #sleep: (ms: number) => Promise<void>;
 
   constructor(options: NotificatorOptions) {
     const id = String(options?.idInstance ?? "").trim();
@@ -110,7 +114,6 @@ export class Notificator {
     this.idInstance = id;
     this.timeoutMs = options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_TIMEOUT_MS;
     this.waitOnTestRateLimit = options.waitOnTestRateLimit === true;
-    this.#sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.#apiToken = token;
   }
 
@@ -129,12 +132,21 @@ export class Notificator {
     return this.#request("GET", "logout");
   }
 
-  /** Есть ли номер в WhatsApp. Номер — в любом виде: «+996 555 123-456», «996555123456» или chatId «…@c.us». Нужна оплата. */
+  /** Есть ли номер в WhatsApp. Номер — в любом виде: «+996 555 123-456», «996555123456» или chatId «…@c.us». Только WhatsApp (у Telegram — unsupported_channel). Без оплаты — тестовый режим. */
   async checkWhatsapp(phone: string | number): Promise<CheckWhatsappResponse> {
     return this.#request("POST", "checkWhatsapp", { phoneNumber: Number(toDigits(phone)) });
   }
 
-  /** Отправить текст. Получатель — номер в любом виде или chatId «…@c.us». Текст — 1–20 000 символов. Нужна оплата. */
+  /** Есть ли номер в мессенджере подключения (WhatsApp или Telegram). Только номер, не @ник. Без оплаты — тестовый режим. */
+  async checkAccount(phone: string | number): Promise<CheckAccountResponse> {
+    return this.#request("POST", "checkAccount", { phoneNumber: Number(toDigits(phone)) });
+  }
+
+  /**
+   * Отправить текст. Получатель — номер в любом виде или chatId «…@c.us»; у Telegram ещё «@username» и «<id>@tg»
+   * из входящего вебхука. Текст — 1–20 000 символов (предел Telegram меньше — ошибка message_too_long).
+   * Без оплаты — тестовый режим.
+   */
   async sendMessage(to: string | number, text: string): Promise<SendMessageResponse> {
     if (typeof text !== "string" || text.trim() === "" || [...text].length > 20000) {
       throw new NotificatorError(0, "invalid_request", "text must be 1–20000 characters");
@@ -153,7 +165,7 @@ export class Notificator {
         err.code === "test_rate_limit" &&
         (err.retryAfter ?? 0) <= MAX_WAIT_SECONDS
       ) {
-        await this.#sleep(Math.max(err.retryAfter ?? 1, 1) * 1000);
+        await internals.sleep(Math.max(err.retryAfter ?? 1, 1) * 1000);
         return this.#once<T>(method, name, body);
       }
       throw err;
@@ -221,20 +233,6 @@ export class Notificator {
   }
 }
 
-/**
- * Секунды до повтора: поле retryAfter тела, иначе заголовок Retry-After (секунды или HTTP-дата). Нет — undefined.
- */
-export function parseRetryAfter(fromBody: unknown, header: string | null, now: number = Date.now()): number | undefined {
-  if (typeof fromBody === "number" && Number.isFinite(fromBody) && fromBody >= 0) {
-    return Math.ceil(fromBody);
-  }
-  const h = header?.trim();
-  if (!h) return undefined;
-  if (/^\d+$/.test(h)) return Number(h);
-  const at = Date.parse(h);
-  return Number.isNaN(at) ? undefined : Math.max(Math.ceil((at - now) / 1000), 0);
-}
-
 function describe(err: unknown): string {
   const e = err as { message?: unknown; cause?: { code?: unknown } } | undefined;
   const code = typeof e?.cause?.code === "string" ? e.cause.code : "";
@@ -261,7 +259,7 @@ export function toDigits(phone: string | number): string {
   return digits;
 }
 
-/** chatId личного чата: «996555123456@c.us». Другой готовый адрес с «@» передаётся серверу как есть. */
+/** chatId личного чата: «996555123456@c.us». Другой адрес с «@» («<id>@tg», «@username») передаётся серверу как есть. */
 export function toChatId(to: string | number): string {
   const s = typeof to === "string" ? to.trim() : to;
   if (typeof s === "string" && s.includes("@") && !s.endsWith("@c.us")) {
@@ -294,7 +292,7 @@ export interface InstanceData {
   idInstance: number;
   /** Номер подключения: «996555000111@c.us». */
   wid: string;
-  typeInstance: "whatsapp";
+  typeInstance: "whatsapp" | "telegram";
 }
 
 interface WebhookBase {
@@ -331,6 +329,7 @@ export interface OutgoingMessageStatusWebhook extends WebhookBase {
   typeWebhook: "outgoingMessageStatus";
   idMessage: string;
   chatId: string;
+  /** У Telegram бывает только read. */
   status: "delivered" | "read";
 }
 

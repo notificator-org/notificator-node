@@ -1,7 +1,7 @@
 {
   "name": "notificator-sdk",
-  "version": "0.1.0",
-  "description": "Официальный SDK Notificator для Node.js: отправка сообщений WhatsApp через API и проверка подписи вебхуков",
+  "version": "1.0.0",
+  "description": "Официальный SDK Notificator для Node.js: отправка сообщений WhatsApp и Telegram по HTTP API и проверка подписи вебхуков. Send WhatsApp and Telegram messages and verify webhooks.",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
@@ -17,8 +17,8 @@
     "node": ">=18"
   },
   "sideEffects": false,
-  "keywords": ["notificator", "whatsapp", "whatsapp-api", "sdk"],
-  "homepage": "https://notificator.org",
+  "keywords": ["notificator", "whatsapp", "whatsapp-api", "telegram", "messaging", "notifications", "send-message", "webhook", "sdk", "kyrgyzstan"],
+  "homepage": "https://notificator.org/developers/sdk/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/notificator-org/notificator-node.git"

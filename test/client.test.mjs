@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHmac } from "node:crypto";
 import { inspect } from "node:util";
-import { Notificator, NotificatorError, parseRetryAfter, toChatId, toDigits, verifyWebhook } from "../dist/index.js";
+import { Notificator, NotificatorError, toChatId, toDigits, verifyWebhook } from "../dist/index.js";
+import { internals, parseRetryAfter } from "../dist/internal.js";
 
 const TOKEN = "tok3n-s3cr3t-value";
 
@@ -206,13 +207,14 @@ test("тестовый режим: коды, retryAfter (тело и загол�
 
 test("waitOnTestRateLimit: ждёт retryAfter и повторяет один раз; daily и recipients — никогда", async () => {
   const slept = [];
-  const sleep = async (ms) => { slept.push(ms); };
+  const realSleep = internals.sleep;
+  internals.sleep = async (ms) => { slept.push(ms); };
   const rate = [429, { code: "test_rate_limit", error: "wait", retryAfter: 9 }, { "Retry-After": "9" }];
 
   // Выключено (по умолчанию): ошибка сразу, один запрос.
   let srv = await headerServer([rate, [200, { idMessage: "A" }]]);
   try {
-    const n = new Notificator({ apiUrl: srv.url, idInstance: 1, apiToken: TOKEN, sleep });
+    const n = new Notificator({ apiUrl: srv.url, idInstance: 1, apiToken: TOKEN });
     await assert.rejects(n.sendMessage("996555000001", "x"), { code: "test_rate_limit" });
     assert.deepEqual([srv.seen.length, slept.length], [1, 0]);
   } finally {
@@ -221,7 +223,7 @@ test("waitOnTestRateLimit: ждёт retryAfter и повторяет один р
   // Включено: пауза 9 с, повтор — успех.
   srv = await headerServer([rate, [200, { idMessage: "B" }]]);
   try {
-    const n = new Notificator({ apiUrl: srv.url, idInstance: 1, apiToken: TOKEN, waitOnTestRateLimit: true, sleep });
+    const n = new Notificator({ apiUrl: srv.url, idInstance: 1, apiToken: TOKEN, waitOnTestRateLimit: true });
     assert.deepEqual(await n.sendMessage("996555000001", "x"), { idMessage: "B" });
     assert.deepEqual([srv.seen.length, slept], [2, [9000]]);
   } finally {
@@ -231,7 +233,7 @@ test("waitOnTestRateLimit: ждёт retryAfter и повторяет один р
   slept.length = 0;
   srv = await headerServer([rate, rate, [200, { idMessage: "C" }]]);
   try {
-    const n = new Notificator({ apiUrl: srv.url, idInstance: 1, apiToken: TOKEN, waitOnTestRateLimit: true, sleep });
+    const n = new Notificator({ apiUrl: srv.url, idInstance: 1, apiToken: TOKEN, waitOnTestRateLimit: true });
     await assert.rejects(n.checkWhatsapp("996555000001"), { code: "test_rate_limit" });
     assert.deepEqual([srv.seen.length, slept], [2, [9000]]);
   } finally {
@@ -245,11 +247,96 @@ test("waitOnTestRateLimit: ждёт retryAfter и повторяет один р
     [200, { idMessage: "D" }],
   ]);
   try {
-    const n = new Notificator({ apiUrl: srv.url, idInstance: 1, apiToken: TOKEN, waitOnTestRateLimit: true, sleep });
+    const n = new Notificator({ apiUrl: srv.url, idInstance: 1, apiToken: TOKEN, waitOnTestRateLimit: true });
     await assert.rejects(n.sendMessage("996555000001", "x"), { code: "test_daily_limit" });
     await assert.rejects(n.sendMessage("996555000009", "x"), { code: "test_recipients_limit" });
     assert.deepEqual([srv.seen.length, slept.length], [2, 0]);
   } finally {
     await srv.close();
+    internals.sleep = realSleep;
   }
+});
+
+// ---- Telegram и общие ограничения отправки ----
+
+test("checkAccount: путь и тело; номер в любом виде", async () => {
+  const srv = await fakeServer([[200, { exists: true }], [200, { exists: false }]]);
+  try {
+    const n = new Notificator({ apiUrl: srv.url, idInstance: 5, apiToken: TOKEN });
+    assert.deepEqual(await n.checkAccount("+996 555 123-456"), { exists: true });
+    assert.deepEqual(await n.checkAccount("996555123456@c.us"), { exists: false });
+    for (const bad of ["@aibek_shop", "123456789@tg", "abc"]) {
+      await assert.rejects(n.checkAccount(bad), { code: "invalid_phone", status: 0 });
+    }
+    assert.deepEqual(srv.seen.map((r) => `${r.method} ${r.url}`), Array(2).fill(`POST /waInstance5/checkAccount/${TOKEN}`));
+    assert.deepEqual(srv.seen.map((r) => r.body), Array(2).fill({ phoneNumber: 996555123456 }));
+  } finally {
+    await srv.close();
+  }
+});
+
+test("sendMessage: номер, <id>@tg и @username", async () => {
+  const cases = [
+    ["+996 555 123-456", "996555123456@c.us"],
+    ["996555123456@c.us", "996555123456@c.us"],
+    ["123456789@tg", "123456789@tg"],
+    ["@aibek_shop", "@aibek_shop"],
+    ["  @Aibek_Shop  ", "@Aibek_Shop"],
+  ];
+  const srv = await fakeServer(cases.map(() => [200, { idMessage: "1234" }]));
+  try {
+    const n = new Notificator({ apiUrl: srv.url, idInstance: 5, apiToken: TOKEN });
+    for (const [to, chatId] of cases) {
+      assert.equal(toChatId(to), chatId);
+      assert.deepEqual(await n.sendMessage(to, "Привет"), { idMessage: "1234" });
+    }
+    assert.deepEqual(srv.seen.map((r) => r.body), cases.map(([, chatId]) => ({ chatId, message: "Привет" })));
+  } finally {
+    await srv.close();
+  }
+});
+
+test("ошибки Telegram и ограничений: code, status, retryAfter; повтора нет", async () => {
+  const cases = [
+    [400, "not_on_telegram", undefined, {}],
+    [400, "chat_unknown", undefined, {}],
+    [400, "message_too_long", undefined, {}],
+    [400, "unsupported_channel", undefined, {}],
+    [429, "new_recipients_limit", 3600, { retryAfter: 3600 }],
+    [429, "sending_paused", 86400, { retryAfter: 86400 }],
+    [429, "too_many_requests", 3, { retryAfter: 3 }],
+  ];
+  const srv = await fakeServer(cases.map(([status, code, , extra]) => [status, { code, error: code, ...extra }]));
+  const slept = [];
+  const realSleep = internals.sleep;
+  internals.sleep = async (ms) => { slept.push(ms); };
+  try {
+    const n = new Notificator({ apiUrl: srv.url, idInstance: 5, apiToken: TOKEN, waitOnTestRateLimit: true });
+    for (const [status, code, retryAfter] of cases) {
+      const e = await n.sendMessage("@aibek_shop", "x").catch((x) => x);
+      assert.deepEqual([e.status, e.code, e.retryAfter, e.isTestModeLimit], [status, code, retryAfter, false]);
+    }
+    assert.deepEqual([srv.seen.length, slept.length], [cases.length, 0]);
+  } finally {
+    internals.sleep = realSleep;
+    await srv.close();
+  }
+  // Только заголовок Retry-After.
+  const hdr = await headerServer([[429, { code: "new_recipients_limit", error: "x" }, { "Retry-After": "120" }], [429, { code: "sending_paused", error: "x" }, { "Retry-After": "60" }]]);
+  try {
+    const n = new Notificator({ apiUrl: hdr.url, idInstance: 5, apiToken: TOKEN });
+    await assert.rejects(n.sendMessage("123456789@tg", "x"), { code: "new_recipients_limit", retryAfter: 120 });
+    await assert.rejects(n.sendMessage("123456789@tg", "x"), { code: "sending_paused", retryAfter: 60 });
+  } finally {
+    await hdr.close();
+  }
+});
+
+test("вебхук Telegram: подпись проверяется, поля разбираются", () => {
+  const body = JSON.stringify({ typeWebhook: "incomingMessageReceived", instanceData: { idInstance: 5, wid: "996555000111@c.us", typeInstance: "telegram" },
+    timestamp: 1, idMessage: "77", senderData: { chatId: "123456789@tg", sender: "123456789@tg", senderName: "Айбек" },
+    messageData: { typeMessage: "textMessage", textMessageData: { textMessage: "Привет" } } });
+  assert.equal(verifyWebhook(body, "sha256=" + createHmac("sha256", "s").update(body).digest("hex"), "s"), true);
+  const ev = JSON.parse(body);
+  assert.deepEqual([ev.instanceData.typeInstance, toChatId(ev.senderData.chatId)], ["telegram", "123456789@tg"]);
 });

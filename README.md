@@ -1,7 +1,14 @@
 # notificator-node — Node.js SDK для Notificator
 
-Официальный SDK [Notificator](https://notificator.org) для Node.js: отправка сообщений WhatsApp через API,
-состояние номера, QR для привязки и проверка подписи вебхуков.
+Notificator — сервис, через который бизнес отправляет сообщения **WhatsApp** и **Telegram** со своего номера или
+аккаунта по HTTP API и получает ответы вебхуками. Этот пакет — официальный SDK Notificator для Node.js: отправка
+текстовых сообщений, проверка номера, состояние подключения, QR для привязки и проверка подписи вебхуков.
+Попробовать можно без оплаты, в [тестовом режиме](#тестовый-режим).
+
+*Node.js SDK for [Notificator](https://notificator.org): send WhatsApp and Telegram messages over an HTTP API and verify
+webhook signatures. The documentation is in Russian.*
+
+Notificator использует Telegram API и не связан с Telegram.
 
 - Node.js 18+, ESM, типы TypeScript в комплекте.
 - Ноль зависимостей: запросы — встроенный `fetch`, подпись — `node:crypto`.
@@ -10,6 +17,58 @@
 
 ```bash
 npm install notificator-sdk
+```
+
+## Быстрый старт
+
+1. В [кабинете](https://home.notificator.org) создайте подключение — WhatsApp или Telegram — и отсканируйте QR.
+2. Возьмите у подключения ID и API-токен и положите в переменные окружения `NOTIFICATOR_ID_INSTANCE` и
+   `NOTIFICATOR_API_TOKEN`. Токен не пишите в код.
+
+Мессенджер задаётся подключением: код один и тот же, отличаются только ID, токен и то, кому можно написать.
+
+### WhatsApp
+
+```js
+// whatsapp.mjs — запуск: node whatsapp.mjs
+import { Notificator, NotificatorError } from "notificator-sdk";
+
+const notificator = new Notificator({
+  apiUrl: process.env.NOTIFICATOR_API_URL, // можно не задавать
+  idInstance: process.env.NOTIFICATOR_ID_INSTANCE, // подключение WhatsApp
+  apiToken: process.env.NOTIFICATOR_API_TOKEN,
+});
+
+try {
+  const { idMessage } = await notificator.sendMessage("+996 555 123-456", "Здравствуйте! Ваш заказ готов.");
+  console.log("Отправлено:", idMessage);
+} catch (err) {
+  if (!(err instanceof NotificatorError)) throw err;
+  console.error(err.code, err.message);
+  process.exitCode = 1;
+}
+```
+
+### Telegram
+
+```js
+// telegram.mjs — запуск: node telegram.mjs
+import { Notificator, NotificatorError } from "notificator-sdk";
+
+const notificator = new Notificator({
+  apiUrl: process.env.NOTIFICATOR_API_URL, // можно не задавать
+  idInstance: process.env.NOTIFICATOR_ID_INSTANCE, // подключение Telegram
+  apiToken: process.env.NOTIFICATOR_API_TOKEN,
+});
+
+try {
+  const { idMessage } = await notificator.sendMessage("+996 555 123-456", "Здравствуйте! Ваш заказ готов."); // после оплаты можно и по нику: "@aibek_shop"
+  console.log("Отправлено:", idMessage);
+} catch (err) {
+  if (!(err instanceof NotificatorError)) throw err;
+  console.error(err.code, err.message);
+  process.exitCode = 1;
+}
 ```
 
 ## Настройка
@@ -44,7 +103,48 @@ const { idMessage } = await notificator.sendMessage("+996 555 123-456", "Здр�
 `996555123456@c.us`. SDK сам приводит его к формату сервера; неверный номер (меньше 8 или больше 15 цифр, буквы)
 — ошибка `invalid_phone` ещё до запроса. Текст — от 1 до 20 000 символов.
 
-Без оплаты отправка и проверка номера работают в [тестовом режиме](#тестовый-режим) — с ограничениями; после оплаты ограничений нет.
+Проверить номер заранее, без запроса: `toDigits(phone)` вернёт только цифры, `toChatId(to)` — готовый `chatId`; неверный номер — `invalid_phone`.
+
+Без оплаты отправка и проверка номера работают в [тестовом режиме](#тестовый-режим) — с ограничениями. Оплата снимает только ограничения тестового режима; общие ограничения отправки остаются (см. [Ошибки](#ошибки) и [Telegram](#telegram)).
+
+## Telegram
+
+Подключение Telegram создаётся в кабинете (QR и, если он включён, облачный пароль). Методы, адрес API и формат
+вебхуков те же, что у WhatsApp: один клиент SDK — одно подключение, канал задан самим подключением.
+Notificator использует Telegram API и не связан с Telegram.
+
+```js
+// Клиент тот же — с idInstance и токеном подключения Telegram.
+const { exists } = await notificator.checkAccount("+996 555 123-456");
+
+await notificator.sendMessage("+996 555 123-456", "Здравствуйте!"); // по номеру
+await notificator.sendMessage("@aibek_shop", "Здравствуйте!"); // по нику
+
+// Ответ на входящее — внутри обработчика вебхука, после проверки подписи:
+if (event.typeWebhook === "incomingMessageReceived" && event.instanceData.typeInstance === "telegram") {
+  await notificator.sendMessage(event.senderData.chatId, "Получили, скоро ответим"); // "123456789@tg"
+}
+```
+
+| | WhatsApp | Telegram |
+|---|---|---|
+| Получатель в `sendMessage` | номер, `…@c.us` | номер, `…@c.us`, `@username`, `<id>@tg` |
+| `checkAccount` (только номер) | работает | работает; `exists: false` и у тех, кто скрыл номер |
+| `checkWhatsapp` | работает | `unsupported_channel` |
+| Длина текста | до 20 000 символов | обычно до 4096, длиннее — `message_too_long` |
+| Статусы исходящего | `delivered`, `read` | только `read` |
+| `typeInstance` в вебхуке | `whatsapp` | `telegram` |
+| `chatId` входящего | `<номер>@c.us` | `<id>@tg` |
+| QR в `getQr()` | обновляется примерно каждые 20 с | примерно каждые 30 с; если нужен облачный пароль — `type: "error"`, ввести его можно в кабинете |
+
+- `idMessage` у Telegram уникален **только внутри подключения** — храните его вместе с ID подключения.
+- `<id>@tg` работает для тех, кому вы уже отправляли через API, и для написавших первыми после последнего запуска
+  сервера; иначе — `chat_unknown`.
+- В тестовом режиме на `@username` и `<id>@tg` отправлять нельзя (`test_recipients_limit`): только по номеру.
+- Ограничения Telegram действуют и после оплаты, на каждое подключение: 1 сообщение в 3 с и 60 поисков номера или
+  ника в час (`too_many_requests`), 30 новых получателей в сутки по Бишкеку (`new_recipients_limit`). Если сам
+  Telegram ограничил аккаунт — пауза 24 часа (`sending_paused`). У этих ошибок заполнен `retryAfter`.
+- Передаются только личные чаты с людьми: группы, каналы и боты не поддерживаются.
 
 ## Состояние номера и привязка
 
@@ -65,7 +165,8 @@ await notificator.logout(); // отвязать номер
 | `getState()` | состояние номера | работает |
 | `getQr()` | QR для привязки (обновляется примерно каждые 20 с) | работает |
 | `logout()` | отвязать номер | работает |
-| `checkWhatsapp(phone)` | есть ли номер в WhatsApp | тестовый режим |
+| `checkAccount(phone)` | есть ли номер в мессенджере подключения | тестовый режим |
+| `checkWhatsapp(phone)` | есть ли номер в WhatsApp (только WhatsApp) | тестовый режим |
 | `sendMessage(to, text)` | отправить текст | тестовый режим |
 
 ## Вебхуки
@@ -113,15 +214,16 @@ app.listen(3000);
 | Правило | Значение | Ошибка |
 |---|---|---|
 | Получатели | первые **3** разных номера, на которые сообщение **ушло**, закрепляются; на другие — нельзя | `403 test_recipients_limit` |
-| Интервал | не чаще **1 запроса в 15 с** — `sendMessage` и `checkWhatsapp` вместе | `429 test_rate_limit` |
+| Интервал | не чаще **1 запроса в 15 с** — `sendMessage`, `checkAccount` и `checkWhatsapp` вместе | `429 test_rate_limit` |
 | В сутки | не больше **100** запросов (сутки по Бишкеку) | `429 test_daily_limit` |
 
-- Номер закрепляется только после успешной отправки: `not_on_whatsapp`, `send_failed` и другие ошибки места не занимают.
+- Номер закрепляется только после успешной отправки: `not_on_whatsapp`, `not_on_telegram`, `send_failed` и другие ошибки места не занимают.
 - Интервал и суточный предел тратит **любая попытка**, дошедшая до сервера, — в том числе отказ
-  `test_recipients_limit` и ошибки WhatsApp. Неверный номер и пустой текст SDK отклоняет до запроса — они не тратятся.
-- `checkWhatsapp` номера не закрепляет, но входит в интервал и предел.
-- Закреплённые номера не меняются (сбросить может только поддержка). После оплаты ограничений нет; подписка
-  закончилась — снова тестовый режим с теми же номерами.
+  `test_recipients_limit` и ошибки мессенджера. Неверный номер и пустой текст SDK отклоняет до запроса — они не тратятся.
+- `checkAccount` и `checkWhatsapp` номера не закрепляют, но входят в интервал и предел.
+- Закреплённые номера не меняются (сбросить может только поддержка). Оплата снимает только ограничения тестового режима,
+  общие ограничения отправки (`too_many_requests`, `sending_paused`, у Telegram ещё `new_recipients_limit`) остаются.
+  Подписка закончилась — снова тестовый режим с теми же номерами.
 - Тестовое сообщение из кабинета считается по тем же правилам и счётчикам.
 - К сообщениям ничего не добавляется — уходит ровно ваш текст.
 
@@ -179,7 +281,7 @@ try {
 |---|---|---|
 | `unauthorized` | 401 | неверный ID подключения или токен |
 | `account_blocked` | 403 | аккаунт заблокирован — напишите в поддержку |
-| `not_authorized` | 409 | номер не привязан или ещё не подключился |
+| `not_authorized` | 409 | номер или аккаунт не привязан или ещё не подключился |
 | `not_on_whatsapp` | 400 | номера нет в WhatsApp |
 | `invalid_request` | 400 | неверный номер или текст (пустой, длиннее 20 000 символов) |
 | `unsupported_chat` | 400 | отправка в такой чат пока не поддерживается (группы) |
@@ -188,7 +290,14 @@ try {
 | `test_recipients_limit` | 403 | тестовый режим: только 3 закреплённых номера — они в `recipients` |
 | `test_rate_limit` | 429 | тестовый режим: не чаще 1 запроса в 15 с — повторить через `retryAfter` секунд |
 | `test_daily_limit` | 429 | тестовый режим: 100 запросов за сутки исчерпаны — `retryAfter` до полуночи по Бишкеку |
-| `send_failed` | 502 | WhatsApp не принял запрос — можно повторить позже |
+| `not_on_telegram` | 400 | получателя нет в Telegram или он скрыл номер; ник не найден, это бот, группа или канал |
+| `chat_unknown` | 400 | `<id>@tg` неизвестен подключению (см. «Telegram») |
+| `message_too_long` | 400 | текст длиннее предела Telegram |
+| `unsupported_channel` | 400 | метод не для мессенджера этого подключения (`checkWhatsapp` у Telegram) |
+| `new_recipients_limit` | 429 | Telegram: предел новых получателей за сутки — `retryAfter` до полуночи по Бишкеку |
+| `sending_paused` | 429 | отправка на паузе: WhatsApp — на 1 час (много номеров без WhatsApp), Telegram — на 24 часа (ограничение аккаунта); ждать `retryAfter` |
+| `too_many_requests` | 429 | слишком частые запросы — повторить через `retryAfter` |
+| `send_failed` | 502 | мессенджер не принял запрос — можно повторить позже |
 | `internal` | 500 | ошибка сервера |
 | `invalid_phone` | 0 | неверный номер — запрос не отправлялся |
 | `network_error` | 0 | сеть недоступна |
@@ -219,6 +328,17 @@ async function sendWithRetry(to, text, attempts = 3) {
 }
 ```
 
+## Чего нет
+
+- Отправляется только текст: файлы, картинки и голосовые не отправляются. У входящих с файлом приходят тип и подпись,
+  сам файл не передаётся.
+- Группы, каналы и боты не поддерживаются — только личные чаты.
+- Нет метода массовой рассылки и отложенной отправки: сообщения уходят по одному и с [ограничениями](#ошибки).
+- Нет истории переписки и опроса входящих: входящие приходят только вебхуком.
+- Подключение создаётся, оплачивается и настраивается (в том числе вебхук) только в кабинете, не через SDK.
+- У Telegram нет статуса «доставлено», только «прочитано».
+- Только ESM: сборки CommonJS нет.
+
 ## Лицензия
 
 MIT
@@ -228,4 +348,8 @@ MIT
 - Node.js — https://github.com/notificator-org/notificator-node (`npm install notificator-sdk`)
 - Python — https://github.com/notificator-org/notificator-python (`pip install notificator-sdk`)
 - Go — https://github.com/notificator-org/notificator-go (`go get github.com/notificator-org/notificator-go`)
-- Документация API — https://notificator.org/developers/
+- Документация: https://notificator.org/developers/
+  ([API](https://notificator.org/developers/api/), [вебхуки](https://notificator.org/developers/webhooks/),
+  [SDK](https://notificator.org/developers/sdk/))
+- Для ИИ-помощников: [инструкция для ИИ-агента одним файлом](https://notificator.org/notificator-agent.md)
+  ([как ей пользоваться](https://notificator.org/developers/ai-agents/)) и https://notificator.org/llms.txt
